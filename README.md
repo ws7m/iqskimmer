@@ -10,10 +10,11 @@ Multi-channel CW skimmer for FlexRadio DAX IQ streams. Written in Rust with an e
 ## GUI Controls
 
 - Top: Select I/Q source, Radio IP, Discover, DAX IQ Channel, rate, Start/stop
-- Next line: slider detect dB, slider for floor, slider for range, swap I/Q, Full span, Save text, Open folder, Alerts, Preferences, Slice displays
-  - Detect dB is the detect threshold
-  - Floor sets the background color and signal floor of the waterfall
-  - Range sets the signal range on the waterfall
+- Next line: Detect, Max decoders, Waterfall Black level and Contrast, swap I/Q, Full span, Save text, Open folder, Alerts, Preferences, Slice displays
+  - Detect ≥ (dB) - how far a signal must rise above the local noise to get a decoder. Lower it to catch weaker signals (more false decodes). It does not change the waterfall
+  - Max decoders - most decoders that can run at once
+  - Waterfall Black level (dB) - signal level above the noise drawn as the dark background. Raise it to darken the waterfall and hide noise
+  - Waterfall Contrast (dB) - dB from background to brightest color. Smaller means more contrast
   - Save text - Toggles on saving decoded text to small text files
   - Alerts - Provides a window to enter comma separated alerts.  Example:  W1AW, QST, CQ, WS7M
   - Preferences (Cmd+, or Ctrl+,) - Decoder settings, remembered between launches:

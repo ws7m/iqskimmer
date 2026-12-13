@@ -372,10 +372,27 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             // Narrower than egui's default 100 points; the value box beside each gives precision.
             ui.spacing_mut().slider_width = 60.0;
-            ui.add(egui::Slider::new(&mut self.settings.threshold_db, 4.0..=30.0).text("detect dB"));
-            ui.add(egui::Slider::new(&mut self.floor_db, -10.0..=20.0).text("floor"));
-            ui.add(egui::Slider::new(&mut self.range_db, 10.0..=50.0).text("range"));
-            ui.add(egui::DragValue::new(&mut self.settings.max_decoders).range(1..=2000).prefix("max decoders "));
+            // Each label goes before its slider: egui's own slider text sits after it, which
+            // reads as the label of the next slider in a row.
+            let detect_tip = "Signals must be this many dB above the local noise level to get a \
+                              decoder. Lower it to catch weaker signals (more false decodes). \
+                              It does not change the waterfall.";
+            ui.label("Detect ≥").on_hover_text(detect_tip);
+            ui.add(egui::Slider::new(&mut self.settings.threshold_db, 4.0..=30.0).suffix(" dB"))
+                .on_hover_text(detect_tip);
+            ui.label("Max decoders");
+            ui.add(egui::DragValue::new(&mut self.settings.max_decoders).range(1..=2000))
+                .on_hover_text("Most decoders that can run at once");
+            ui.separator();
+            ui.label("Waterfall:");
+            let black_tip = "Signal level, in dB above the noise, drawn as the dark background. \
+                             Raise it to darken the waterfall and hide noise.";
+            ui.label("Black level").on_hover_text(black_tip);
+            ui.add(egui::Slider::new(&mut self.floor_db, -10.0..=20.0).suffix(" dB")).on_hover_text(black_tip);
+            let contrast_tip = "dB from background to brightest color. Smaller means more contrast.";
+            ui.label("Contrast").on_hover_text(contrast_tip);
+            ui.add(egui::Slider::new(&mut self.range_db, 10.0..=50.0).suffix(" dB")).on_hover_text(contrast_tip);
+            ui.separator();
             ui.checkbox(&mut self.settings.swap_iq, "Swap I/Q");
             if ui.button("Full span").clicked() {
                 self.view_rate = 0;
