@@ -19,6 +19,7 @@ Multi-channel CW skimmer for FlexRadio DAX IQ streams. Written in Rust with an e
   - Preferences (Cmd+, or Ctrl+,) - Decoder settings, remembered between launches:
     - Decoder spacing - closest two decoders may be (default 75 Hz). Lower it to separate stations close together; raise it if one signal shows as two lines
     - Hold text - how long a decoder's line stays up after its last character (default 30 s)
+    - Party Hams connection - connect to Party Hams Logger (address, default 127.0.0.1, and port, default 52001). See below.
 - Waterfall:
   - Left click on a signal in the waterfall highlights that signal.  Decoded text is shown below in decoder line.
   - Above decoded text in decoder line is frequency highlighted, estimated CW WPM and signal dB
@@ -31,6 +32,16 @@ Multi-channel CW skimmer for FlexRadio DAX IQ streams. Written in Rust with an e
   - If alert text was entered, discovered text will be listed in the alerts area along with date/time
   - Double click on an alert to move Slice A to the frequency.
     
+## Party Hams Logger connection
+
+IQ Skimmer can ask Party Hams Logger whether each decoded callsign has already been worked on this band in CW.
+
+- In Party Hams Logger, open **Logs → Skimmer API…** and turn it on (port 52001 by default; tick "Allow connections from other computers" if the logger runs on another machine).
+- In IQ Skimmer, open **Preferences**, tick **Party Hams connection**, and enter the logger's address and port. The status line shows the logger's contest and station call once connected.
+- Callsigns still decode in red. When connected, the call of a station **calling CQ** (or TEST) is checked, and if it has **not** been worked on this band and mode it is shown in **bright green**, and a `NOT WORKED on <band> CW` line is added to the alerts area at the bottom (double-click it to move slice A there).
+- Once you log the call it turns red again within about a second and its alert is removed.
+- From the command line: `--partyhams HOST[:PORT]`. With `--headless` each CQing call is marked `NEW` or `worked`.
+
 ## Build
 
 ```bash

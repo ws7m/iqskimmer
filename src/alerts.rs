@@ -8,12 +8,21 @@ pub const ALERT_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A watched call heard again within this distance (Hz) is the same alert.
 const SAME_FREQ_HZ: f64 = 200.0;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AlertKind {
+    /// A call from the watch list was decoded.
+    Watched,
+    /// Party Hams Logger says this call hasn't been worked on this band and mode.
+    NotWorked,
+}
+
 pub struct Alert {
     pub when: DateTime<Local>,
     pub call: String,
     /// Absolute frequency (Hz).
     pub hz: f64,
     pub mode: &'static str,
+    pub kind: AlertKind,
     raised: Instant,
 }
 
@@ -64,13 +73,36 @@ impl Alerts {
             if !words(text).any(|w| word_is_call(w, call)) {
                 continue;
             }
-            if self.list.iter().any(|a| &a.call == call && (a.hz - hz).abs() < SAME_FREQ_HZ) {
+            if self.has(call, hz, AlertKind::Watched) {
                 continue;
             }
-            self.list.insert(0, Alert { when: Local::now(), call: call.clone(), hz, mode: "CW", raised: now });
+            let alert = Alert { when: Local::now(), call: call.clone(), hz, mode: "CW", kind: AlertKind::Watched, raised: now };
+            self.list.insert(0, alert);
             raised += 1;
         }
         raised
+    }
+
+    fn has(&self, call: &str, hz: f64, kind: AlertKind) -> bool {
+        self.list.iter().any(|a| a.kind == kind && a.call == call && (a.hz - hz).abs() < SAME_FREQ_HZ)
+    }
+
+    /// Raise a "not worked" alert for `call` decoded at `hz` (absolute), unless one is already
+    /// up for that call on that frequency. True if one was raised.
+    pub fn not_worked(&mut self, call: &str, hz: f64, now: Instant) -> bool {
+        if self.has(call, hz, AlertKind::NotWorked) {
+            return false;
+        }
+        let alert =
+            Alert { when: Local::now(), call: call.to_string(), hz, mode: "CW", kind: AlertKind::NotWorked, raised: now };
+        self.list.insert(0, alert);
+        true
+    }
+
+    /// Drop "not worked" alerts for which `still_new(call, hz)` is false, e.g. once the call
+    /// has been logged, or when the logger connection is turned off.
+    pub fn retain_not_worked(&mut self, mut still_new: impl FnMut(&str, f64) -> bool) {
+        self.list.retain(|a| a.kind != AlertKind::NotWorked || still_new(&a.call, a.hz));
     }
 
     /// Drop alerts older than `ALERT_LIFETIME`.
@@ -113,6 +145,25 @@ mod tests {
         a.check("W1AW TEST", 7_026_000.0, t); // a different frequency is a new alert
         a.check("K1ABC 5NN", 7_025_000.0, t); // a different call is a new alert
         assert_eq!(a.list.len(), 3);
+    }
+
+    #[test]
+    fn not_worked_alerts() {
+        let mut a = Alerts::default();
+        let t = Instant::now();
+        assert!(a.not_worked("W1AW", 14_025_000.0, t));
+        assert!(!a.not_worked("W1AW", 14_025_050.0, t)); // same signal
+        assert!(a.not_worked("W1AW", 7_025_000.0, t)); // another frequency
+        assert!(a.not_worked("K1ABC", 14_030_000.0, t));
+        assert_eq!(a.list[0].kind, AlertKind::NotWorked);
+        // A watched call is alerted separately from its not-worked alert.
+        a.set_watch_list("W1AW");
+        a.check("CQ W1AW", 14_025_000.0, t);
+        assert_eq!(a.list.len(), 4);
+        // W1AW is logged on 20m: its 20m not-worked alert goes; the watch alert stays.
+        a.retain_not_worked(|call, hz| !(call == "W1AW" && hz > 14e6));
+        assert_eq!(a.list.len(), 3);
+        assert!(a.list.iter().any(|x| x.call == "W1AW" && x.kind == AlertKind::Watched));
     }
 
     #[test]

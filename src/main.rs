@@ -5,6 +5,7 @@ mod alerts;
 mod dsp;
 mod engine;
 mod gui;
+mod partyhams;
 mod source;
 mod textlog;
 
@@ -57,6 +58,18 @@ struct Args {
     /// List FlexRadios on the LAN and exit
     #[arg(long)]
     discover: bool,
+    /// Connect to Party Hams Logger's Skimmer API at HOST[:PORT] (default port 52001), to
+    /// show calls not yet worked on this band in green
+    #[arg(long, value_name = "HOST[:PORT]")]
+    partyhams: Option<String>,
+}
+
+/// `"host"` or `"host:port"` → (host, port).
+fn parse_partyhams(s: &str) -> Result<(String, u16), String> {
+    match s.rsplit_once(':') {
+        Some((h, p)) => Ok((h.to_string(), p.parse().map_err(|_| format!("bad port in --partyhams {s}"))?)),
+        None => Ok((s.to_string(), partyhams::DEFAULT_PORT)),
+    }
 }
 
 /// The radio's own default (48 kHz) covers only part of a typical panadapter.
@@ -112,8 +125,10 @@ fn main() -> Result<(), String> {
         None
     };
 
+    let ph = args.partyhams.as_deref().map(parse_partyhams).transpose()?;
+
     if let Some(secs) = args.headless {
-        return headless(cfg.expect("source"), settings, secs);
+        return headless(cfg.expect("source"), settings, secs, ph);
     }
 
     let viewport = eframe::egui::ViewportBuilder::default()
@@ -132,11 +147,15 @@ fn main() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_icon(eframe::egui::IconData::default());
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("IQ Skimmer", options, Box::new(move |cc| Ok(Box::new(gui::App::new(cc, settings, cfg)))))
+    eframe::run_native("IQ Skimmer", options, Box::new(move |cc| Ok(Box::new(gui::App::new(cc, settings, cfg, ph)))))
         .map_err(|e| e.to_string())
 }
 
-fn headless(cfg: SourceConfig, settings: Settings, secs: f64) -> Result<(), String> {
+fn headless(cfg: SourceConfig, settings: Settings, secs: f64, ph: Option<(String, u16)>) -> Result<(), String> {
+    let mut logger = partyhams::PartyHams::default();
+    if let Some((host, port)) = &ph {
+        logger.configure(true, host, *port);
+    }
     let mut engine = Engine::new(settings);
     engine.start(cfg)?;
     let t0 = Instant::now();
@@ -152,6 +171,9 @@ fn headless(cfg: SourceConfig, settings: Settings, secs: f64) -> Result<(), Stri
             s.load * 100.0,
             s.status
         );
+        if logger.enabled() {
+            println!("    party hams: {:?}", logger.link());
+        }
         if !s.slices.is_empty() {
             let list: Vec<String> =
                 s.slices.iter().map(|sl| format!("{} {:.3} kHz {}", sl.letter, sl.hz / 1e3, sl.mode)).collect();
@@ -177,12 +199,18 @@ fn headless(cfg: SourceConfig, settings: Settings, secs: f64) -> Result<(), Stri
         }
         for d in s.decoders.iter().filter(|d| d.cw && !d.text.trim().is_empty()) {
             let text: String = d.text.chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
+            let worked = match d.cq_call().and_then(|call| logger.status(call, center + d.offset_hz)) {
+                Some(partyhams::Worked::New) => "NEW",
+                Some(partyhams::Worked::Worked) => "worked",
+                None => "",
+            };
             println!(
-                "{:>11.2} kHz {:>3.0} WPM {:>3.0} dB  {:<12} | {}",
+                "{:>11.2} kHz {:>3.0} WPM {:>3.0} dB  {:<12} {:<6} | {}",
                 (center + d.offset_hz) / 1e3,
                 d.wpm,
                 d.snr_db,
                 d.label,
+                worked,
                 text.trim()
             );
         }

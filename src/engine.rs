@@ -166,7 +166,7 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DecoderView {
     pub id: u64,
     pub offset_hz: f64,
@@ -184,6 +184,18 @@ pub struct DecoderView {
     pub junk: f32,
     /// Looks like Morse. Other decoders sit on digital modes or noise and aren't shown.
     pub cw: bool,
+}
+
+impl DecoderView {
+    /// The callsign this signal is calling CQ (or TEST) with, if any. Only these calls are
+    /// checked against Party Hams Logger: a call merely mentioned in the text (the station
+    /// being worked, or decoding noise) isn't a station you can answer.
+    pub fn cq_call(&self) -> Option<&str> {
+        if !self.cq {
+            return None;
+        }
+        self.label.strip_prefix("CQ ").map(str::trim).filter(|c| !c.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -858,6 +870,14 @@ impl Dsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_cq_calls_are_checked() {
+        let view = |label: &str, cq: bool| DecoderView { label: label.into(), cq, ..Default::default() };
+        assert_eq!(view("CQ W1AW", true).cq_call(), Some("W1AW"));
+        assert_eq!(view("W1AW", false).cq_call(), None); // heard, but not calling CQ
+        assert_eq!(view("", false).cq_call(), None);
+    }
 
     fn channel(id: u64, offset: f64, keying: impl Fn(usize) -> bool) -> Channel {
         let mut c = Channel {

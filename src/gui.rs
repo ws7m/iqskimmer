@@ -1,7 +1,8 @@
 //! egui front end: vertical-frequency waterfall (time scrolls right-to-left, newest at the right),
 //! frequency scale, spot labels aligned to each signal's frequency, and the selected decoder's text.
 
-use crate::alerts::Alerts;
+use crate::alerts::{AlertKind, Alerts};
+use crate::partyhams::{self, Link, PartyHams};
 use crate::engine::{DEFAULT_DECODER_SPACING_HZ, DEFAULT_HOLD_S, DecoderView, Engine, Settings, WF_DB_MIN, WF_DB_STEP, wf_db};
 use crate::source::{SliceState, SourceConfig};
 use crate::source::flex::{self, RadioInfo};
@@ -53,6 +54,10 @@ struct Saved {
     range_db: f32,
     /// A radio source was running at exit: reconnect on launch.
     was_running: bool,
+    /// Party Hams Logger connection: show calls not yet worked on this band in green.
+    ph_enabled: bool,
+    ph_host: String,
+    ph_port: u16,
 }
 
 impl Default for Saved {
@@ -79,6 +84,9 @@ impl Default for Saved {
             floor_db: 2.0,
             range_db: 30.0,
             was_running: false,
+            ph_enabled: false,
+            ph_host: partyhams::DEFAULT_HOST.to_string(),
+            ph_port: partyhams::DEFAULT_PORT,
         }
     }
 }
@@ -124,10 +132,22 @@ pub struct App {
     last_alert_scan: std::time::Instant,
     floor_db: f32,
     range_db: f32,
+    /// Party Hams Logger connection settings as edited in Preferences, and the live client.
+    ph_enabled: bool,
+    ph_host: String,
+    ph_port: u16,
+    partyhams: PartyHams,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, autostart: Option<SourceConfig>) -> Self {
+    /// `partyhams`: a Party Hams Logger to connect to, from the command line (overrides the
+    /// saved preference).
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        autostart: Option<SourceConfig>,
+        partyhams: Option<(String, u16)>,
+    ) -> Self {
         // egui draws weak text (hints) and disabled widgets (source fields while running) by
         // blending halfway toward `noninteractive.weak_bg_fill`, which by default is nearly the
         // background, so they were hard to read. Blend toward mid gray instead, and give normal
@@ -174,6 +194,10 @@ impl App {
             last_alert_scan: std::time::Instant::now(),
             floor_db: 2.0,
             range_db: 30.0,
+            ph_enabled: false,
+            ph_host: partyhams::DEFAULT_HOST.to_string(),
+            ph_port: partyhams::DEFAULT_PORT,
+            partyhams: PartyHams::default(),
         };
         // Command-line sources win; otherwise restore the last session.
         let saved = if autostart.is_none() { cc.storage.and_then(|s| eframe::get_value::<Saved>(s, STORAGE_KEY)) } else { None };
@@ -199,9 +223,17 @@ impl App {
             app.alert_calls = sv.alert_calls;
             app.floor_db = sv.floor_db;
             app.range_db = sv.range_db;
+            app.ph_enabled = sv.ph_enabled;
+            app.ph_host = sv.ph_host;
+            app.ph_port = sv.ph_port;
             if sv.was_running && app.kind == SrcKind::Flex {
                 app.error = app.source_config().and_then(|cfg| app.engine.start(cfg)).err();
             }
+        }
+        if let Some((host, port)) = partyhams {
+            app.ph_enabled = true;
+            app.ph_host = host;
+            app.ph_port = port;
         }
         if let Some(cfg) = autostart {
             match &cfg {
@@ -434,6 +466,9 @@ impl eframe::App for App {
             floor_db: self.floor_db,
             range_db: self.range_db,
             was_running: self.engine.is_running(),
+            ph_enabled: self.ph_enabled,
+            ph_host: self.ph_host.clone(),
+            ph_port: self.ph_port,
         };
         eframe::set_value(storage, STORAGE_KEY, &saved);
     }
@@ -463,6 +498,7 @@ impl eframe::App for App {
             self.kind = SrcKind::Wav;
             self.wav_path = p.display().to_string();
         }
+        self.partyhams.configure(self.ph_enabled, &self.ph_host, self.ph_port);
         if self.settings != self.sent_settings {
             self.engine.set_settings(self.settings.clone());
             self.sent_settings = self.settings.clone();
@@ -521,6 +557,19 @@ impl eframe::App for App {
             for d in decoders.iter().filter(|d| scanning && d.idle_s < 3.0) {
                 raised += self.alerts.check(&d.text, center + d.offset_hz, now);
             }
+            if self.partyhams.enabled() {
+                // A station calling CQ whose call hasn't been worked on this band.
+                for d in decoders.iter().filter(|d| d.idle_s < 3.0) {
+                    let Some(call) = d.cq_call() else { continue };
+                    let hz = center + d.offset_hz;
+                    if self.partyhams.is_new(call, hz) {
+                        self.alerts.not_worked(call, hz, now);
+                    }
+                }
+            }
+            // Once a call is logged (or the connection is off) its not-worked alerts go.
+            let ph = &self.partyhams;
+            self.alerts.retain_not_worked(|call, hz| ph.enabled() && ph.status(call, hz) != Some(partyhams::Worked::Worked));
             if raised > 0 {
                 // Bounces the Dock icon / flashes the taskbar if the window isn't in front.
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -544,6 +593,16 @@ impl eframe::App for App {
                     load * 100.0,
                     status
                 ));
+                match self.partyhams.link() {
+                    Link::Off => {}
+                    Link::Connecting(e) => {
+                        let msg = if e.is_empty() { "Party Hams: connecting…".to_string() } else { format!("Party Hams: {e}") };
+                        ui.colored_label(Palette::of(ui).error, msg);
+                    }
+                    Link::Connected(who) => {
+                        ui.colored_label(Palette::of(ui).new_call, format!("Party Hams: {who}"));
+                    }
+                }
             });
         });
 
@@ -552,7 +611,7 @@ impl eframe::App for App {
         }
         self.alert_window(ctx);
         self.prefs_window(ctx);
-        if self.alerts.watching() || !self.alerts.list.is_empty() {
+        if self.alerts.watching() || !self.alerts.list.is_empty() || self.partyhams.enabled() {
             egui::TopBottomPanel::bottom("alerts")
                 .resizable(true)
                 .default_height(96.0)
@@ -572,7 +631,10 @@ impl eframe::App for App {
                             d.snr_db
                         ));
                     });
-                    ui.label(colored_text(tail_chars(&d.text, 160), FontId::monospace(15.0), &Palette::of(ui)));
+                    let hz = center + d.offset_hz;
+                    let cq = d.cq_call();
+                    let is_new = |call: &str| cq == Some(call) && self.partyhams.is_new(call, hz);
+                    ui.label(colored_text(tail_chars(&d.text, 160), FontId::monospace(15.0), &Palette::of(ui), &is_new));
                 }
                 None => {
                     ui.weak("Click a signal or spot to follow its decoded text. Right-click one to set a radio slice there in CW. Drag the frequency scale to move the radio's panadapter. Scroll to zoom, drag the waterfall to pan, double-click it for full span.");
@@ -742,7 +804,10 @@ impl eframe::App for App {
                 } else {
                     text.to_string()
                 };
-                let galley = painter.layout_job(colored_text(&shown, font.clone(), &pal));
+                let hz = center + d.offset_hz;
+                let cq = d.cq_call();
+                let is_new = |call: &str| cq == Some(call) && self.partyhams.is_new(call, hz);
+                let galley = painter.layout_job(colored_text(&shown, font.clone(), &pal, &is_new));
                 painter.galley(pos2(text_x, py - galley.size().y / 2.0), galley, Color32::WHITE);
             }
             if self.menu_target.is_some() {
@@ -822,6 +887,40 @@ impl App {
                 }
                 ui.weak(format!("spacing {DEFAULT_DECODER_SPACING_HZ:.0} Hz, hold {DEFAULT_HOLD_S:.0} s"));
             });
+            ui.separator();
+            ui.checkbox(&mut self.ph_enabled, "Party Hams connection").on_hover_text(
+                "Ask Party Hams Logger whether each decoded call has been worked on this band in \
+                 CW. Calls not yet worked show in bright green and are listed in the alerts. \
+                 Turn on Logs → Skimmer API… in Party Hams Logger first.",
+            );
+            ui.add_enabled_ui(self.ph_enabled, |ui| {
+                egui::Grid::new("partyhams").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Logger address");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ph_host)
+                            .desired_width(140.0)
+                            .hint_text(partyhams::DEFAULT_HOST),
+                    )
+                    .on_hover_text("127.0.0.1 if Party Hams Logger runs on this computer, else its IP address");
+                    ui.end_row();
+                    ui.label("Port");
+                    ui.add(egui::DragValue::new(&mut self.ph_port).range(1..=65535));
+                    ui.end_row();
+                });
+                let pal = Palette::of(ui);
+                match self.partyhams.link() {
+                    Link::Off => {}
+                    Link::Connecting(e) if e.is_empty() => {
+                        ui.weak("Connecting…");
+                    }
+                    Link::Connecting(e) => {
+                        ui.colored_label(pal.error, format!("Not connected: {e}"));
+                    }
+                    Link::Connected(who) => {
+                        ui.colored_label(pal.new_call, format!("Connected: {who}"));
+                    }
+                }
+            });
         });
         self.show_prefs = open;
     }
@@ -846,8 +945,17 @@ impl App {
                 let mut job = egui::text::LayoutJob::default();
                 let plain = egui::TextFormat::simple(font.clone(), pal.text);
                 job.append(&format!("{}  ", a.when.format("%Y-%m-%d %H:%M:%S")), 0.0, plain.clone());
-                job.append(&format!("{:<10}", a.call), 0.0, egui::TextFormat::simple(font.clone(), pal.call));
+                let call_color = if a.kind == AlertKind::NotWorked { pal.new_call } else { pal.call };
+                job.append(&format!("{:<10}", a.call), 0.0, egui::TextFormat::simple(font.clone(), call_color));
                 job.append(&format!(" {:>10.2} kHz  {}", a.hz / 1e3, a.mode), 0.0, plain);
+                if a.kind == AlertKind::NotWorked {
+                    let band = partyhams::band_for(a.hz).unwrap_or("");
+                    job.append(
+                        &format!("  NOT WORKED on {band} {}", a.mode),
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), pal.new_call),
+                    );
+                }
                 // A full-width clickable row rather than a label, which would select text on
                 // double-click instead of reporting it.
                 let galley = ui.painter().layout_job(job);
@@ -1039,6 +1147,8 @@ const SLICE_RED: Color32 = Color32::from_rgb(255, 70, 70);
 struct Palette {
     text: Color32,
     call: Color32,
+    /// A call Party Hams Logger says hasn't been worked on this band and mode.
+    new_call: Color32,
     keyword: Color32,
     wpm: Color32,
     error: Color32,
@@ -1062,6 +1172,7 @@ impl Palette {
         Self {
             text: Color32::from_rgb(215, 220, 225),
             call: Color32::from_rgb(255, 95, 85),
+            new_call: Color32::from_rgb(60, 255, 60),
             keyword: Color32::from_rgb(110, 150, 255),
             wpm: Color32::from_rgb(150, 160, 175),
             error: Color32::from_rgb(255, 120, 100),
@@ -1081,6 +1192,7 @@ impl Palette {
         Self {
             text: Color32::from_rgb(25, 28, 32),
             call: Color32::from_rgb(195, 25, 25),
+            new_call: Color32::from_rgb(0, 160, 0),
             keyword: Color32::from_rgb(25, 75, 200),
             wpm: Color32::from_rgb(95, 100, 110),
             error: Color32::from_rgb(190, 30, 30),
@@ -1098,9 +1210,11 @@ impl Palette {
 }
 
 /// Decoded text with callsigns in red and common CW words in blue, like CW Skimmer.
+/// Callsigns for which `is_new` is true (the call a station is CQing with, which Party Hams
+/// Logger says hasn't been worked on this band and mode) are bright green instead.
 /// Words are runs of letters, digits and '/', so calls glued to punctuation or prosigns
 /// (`VE2GDI+`, `<BK>N3MK`) still highlight.
-fn colored_text(text: &str, font: FontId, pal: &Palette) -> egui::text::LayoutJob {
+fn colored_text(text: &str, font: FontId, pal: &Palette, is_new: &dyn Fn(&str) -> bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let fmt = |c: Color32| egui::TextFormat::simple(font.clone(), c);
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '/';
@@ -1112,7 +1226,7 @@ fn colored_text(text: &str, font: FontId, pal: &Palette) -> egui::text::LayoutJo
         let color = if !w {
             pal.text
         } else if crate::dsp::callsign::is_callsign(tok) {
-            pal.call
+            if is_new(tok) { pal.new_call } else { pal.call }
         } else if matches!(tok, "CQ" | "TEST" | "TU" | "DE" | "QRZ" | "QRL" | "K" | "5NN" | "73") {
             pal.keyword
         } else {
